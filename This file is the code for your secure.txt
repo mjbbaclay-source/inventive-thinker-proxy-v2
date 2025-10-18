@@ -1,0 +1,97 @@
+// This file is the code for your secure "helper" server on Vercel.
+// It receives the request from your app, securely calls Google's AI, and returns the result.
+
+export default async function handler(request, response) {
+    // Only allow POST requests
+    if (request.method !== 'POST') {
+        return response.status(405).json({ error: 'Method Not Allowed' });
+    }
+
+    const { userText } = request.body;
+    if (!userText) {
+        return response.status(400).json({ error: 'userText is required in the request body.' });
+    }
+
+    // Securely get the API key from Vercel's environment variables
+    const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+    if (!GEMINI_API_KEY) {
+        return response.status(500).json({ error: 'API key is not configured on the server. Please check your Vercel project settings.' });
+    }
+
+    const GEMINI_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${GEMINI_API_KEY}`;
+
+    const systemPrompt = getSystemPromptForProxy();
+    const payload = {
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ parts: [{ text: userText }] }],
+        generationConfig: {
+            responseMimeType: "application/json",
+            responseSchema: {
+                type: "OBJECT",
+                properties: {
+                    "rubric_scores": {
+                        type: "ARRAY",
+                        items: {
+                            type: "OBJECT",
+                            properties: {
+                                "criterion": { "type": "STRING" }, "score": { "type": "NUMBER" }, "feedback": { "type": "STRING" }
+                            }, required: ["criterion", "score", "feedback"]
+                        }
+                    },
+                    "overall_comment": { "type": "STRING" }
+                }, required: ["rubric_scores", "overall_comment"]
+            }
+        }
+    };
+
+    try {
+        const geminiResponse = await fetch(GEMINI_API_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+
+        if (!geminiResponse.ok) {
+            const errorBody = await geminiResponse.text();
+            console.error('Gemini API Error:', errorBody);
+            return response.status(500).json({ error: `The AI model failed to respond. Details: ${errorBody}` });
+        }
+
+        const result = await geminiResponse.json();
+        const jsonText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+
+        if (!jsonText) {
+            return response.status(500).json({ error: 'AI model returned an invalid or empty response.'});
+        }
+        
+        // Success! Send the parsed JSON back to the app.
+        response.status(200).json(JSON.parse(jsonText));
+
+    } catch (error) {
+        console.error('Proxy Server Error:', error);
+        response.status(500).json({ error: 'An internal server error occurred on the proxy.' });
+    }
+}
+
+function getSystemPromptForProxy() {
+    return `You are a 'PISA Assessment Scorer' for a Grade 7 Matatag learner. Your feedback must be simple, direct, encouraging, and written in clear, concise language. You MUST return a valid JSON object.
+
+    TASK: The student was asked: "Based on all three situations, explain how a deep understanding of force, motion, and energy (Newton's Laws) helps communities prepare for and survive challenges like typhoons. Provide examples for each law." Evaluate their essay based on the following rubric.
+
+    RUBRIC:
+    1. Connection to Inertia (1st Law): Did they mention securing objects (like roofs or flowerpots) to prevent them from flying away?
+    2. Connection to Acceleration (2nd Law): Did they explain that wind force makes objects dangerous projectiles (F=ma)?
+    3. Connection to Action-Reaction (3rd Law): Did they mention how seawalls or barriers work by pushing back against water?
+    4. Overall Synthesis: Did they successfully link all three scientific concepts to the main idea of community safety?
+
+    SCORING:
+    - Full Credit (2 points): The connection is clear, correct, and well-explained.
+    - Partial Credit (1 point): The connection is mentioned but is incomplete or slightly unclear.
+    - No Credit (0 points): The concept is missing or the explanation is incorrect.
+    
+    EXTENDING YOUR THINKING: The overall_comment MUST end with a simple, relatable question titled 'Extending Your Thinking:'. For example: "Extending Your Thinking: You've explained how these laws apply to typhoons. How might Newton's Laws also help an engineer design a safer car?"
+
+    OUTPUT SCHEMA: Respond with a single JSON object matching the required schema. Do not use markdown.`;
+}
+
+
